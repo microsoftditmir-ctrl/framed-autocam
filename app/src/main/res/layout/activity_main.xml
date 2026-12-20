@@ -65,7 +65,7 @@
                 android:layout_width="0dp"
                 android:layout_height="50dp"
                 android:layout_weight="1"
-                android:text="FILM: NATURAL"
+                android:text="FILM: AUTO"
                 android:textSize="12sp"
                 android:textColor="#FFFFFF"
                 android:backgroundTint="#333333"

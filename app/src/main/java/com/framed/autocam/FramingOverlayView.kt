@@ -13,6 +13,8 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 class FramingOverlayView @JvmOverloads constructor(
     context: Context,
@@ -23,10 +25,13 @@ class FramingOverlayView @JvmOverloads constructor(
 
     private var subject: PointF? = null
     private var target: PointF? = null
+    private var boxW = 0f
+    private var boxH = 0f
     private var locked = false
     private var progress = 0f
     private var hint = "Tap AUTO FRAME to find the best shot"
     private var roll = 0f
+    private var scanning = false
 
     private var focusX = -1f
     private var focusY = -1f
@@ -35,9 +40,7 @@ class FramingOverlayView @JvmOverloads constructor(
     var showGrid = true
         set(value) { field = value; invalidate() }
 
-    /** Tap to focus: pixel coordinates. */
     var onTap: ((Float, Float) -> Unit)? = null
-    /** Pinch to zoom: multiplicative scale factor per gesture step. */
     var onPinch: ((Float) -> Unit)? = null
 
     private var pinched = false
@@ -62,11 +65,22 @@ class FramingOverlayView @JvmOverloads constructor(
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeWidth = 3f * d
     }
+    private val subjectBracketPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 3f * d
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val targetBracketPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 4.5f * d; strokeCap = Paint.Cap.ROUND
+    }
+    private val scanPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#CCFFFFFF"); style = Paint.Style.STROKE
+        strokeWidth = 3f * d; strokeCap = Paint.Cap.ROUND
+    }
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE; style = Paint.Style.FILL
     }
     private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 2f * d
+        color = Color.parseColor("#AAFFFFFF"); style = Paint.Style.STROKE; strokeWidth = 2f * d
         strokeCap = Paint.Cap.ROUND
     }
     private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -84,12 +98,23 @@ class FramingOverlayView @JvmOverloads constructor(
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
 
-    fun update(subject: PointF?, target: PointF?, locked: Boolean, progress: Float, hint: String) {
+    /** boxW/boxH: size of the subject box, normalized 0..1 (0 = no box). */
+    fun update(
+        subject: PointF?, target: PointF?, boxW: Float, boxH: Float,
+        locked: Boolean, progress: Float, hint: String
+    ) {
         this.subject = subject
         this.target = target
+        this.boxW = boxW
+        this.boxH = boxH
         this.locked = locked
         this.progress = progress
         this.hint = hint
+        invalidate()
+    }
+
+    fun setScanning(on: Boolean) {
+        scanning = on
         invalidate()
     }
 
@@ -106,6 +131,27 @@ class FramingOverlayView @JvmOverloads constructor(
         postInvalidateDelayed(950L)
     }
 
+    private fun brackets(canvas: Canvas, r: RectF, paint: Paint) {
+        val len = max(14f * d, min(r.width(), r.height()) * 0.22f)
+        canvas.drawLine(r.left, r.top, r.left + len, r.top, paint)
+        canvas.drawLine(r.left, r.top, r.left, r.top + len, paint)
+        canvas.drawLine(r.right, r.top, r.right - len, r.top, paint)
+        canvas.drawLine(r.right, r.top, r.right, r.top + len, paint)
+        canvas.drawLine(r.left, r.bottom, r.left + len, r.bottom, paint)
+        canvas.drawLine(r.left, r.bottom, r.left, r.bottom - len, paint)
+        canvas.drawLine(r.right, r.bottom, r.right - len, r.bottom, paint)
+        canvas.drawLine(r.right, r.bottom, r.right, r.bottom - len, paint)
+    }
+
+    private fun boxAround(cx: Float, cy: Float, w: Float, h: Float): RectF {
+        val pad = 6f * d
+        val bw = max(boxW * w, 40f * d)
+        val bh = max(boxH * h, 40f * d)
+        val l = (cx - bw / 2f).coerceIn(pad, max(pad, w - pad - bw))
+        val t = (cy - bh / 2f).coerceIn(pad, max(pad, h - pad - bh))
+        return RectF(l, t, l + bw, t + bh)
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val w = width.toFloat()
@@ -118,7 +164,7 @@ class FramingOverlayView @JvmOverloads constructor(
             canvas.drawLine(0f, 2f * h / 3f, w, 2f * h / 3f, gridPaint)
         }
 
-        // level indicator: a short horizon line that turns green when the phone is level
+        // level indicator
         if (abs(roll) < 25f) {
             levelPaint.color = if (abs(roll) < 1.5f) green else Color.parseColor("#CCFFFFFF")
             val cx = w / 2f
@@ -130,21 +176,39 @@ class FramingOverlayView @JvmOverloads constructor(
             canvas.restore()
         }
 
+        // scanning: wide frame brackets while it looks for a shot
+        if (scanning && subject == null && target == null) {
+            brackets(canvas, RectF(w * 0.10f, h * 0.14f, w * 0.90f, h * 0.86f), scanPaint)
+        }
+
         val t = target
         val s = subject
         if (t != null) {
             val tx = t.x * w
             val ty = t.y * h
-            ringPaint.color = if (locked) green else gold
+            val col = if (locked) green else gold
+            ringPaint.color = col
+            targetBracketPaint.color = col
+
+            if (boxW > 0f && boxH > 0f) {
+                // gold frame = where the subject should end up
+                brackets(canvas, boxAround(tx, ty, w, h), targetBracketPaint)
+            }
             if (s != null && !locked) {
                 canvas.drawLine(s.x * w, s.y * h, tx, ty, linePaint)
             }
-            canvas.drawCircle(tx, ty, 22f * d, ringPaint)
-            if (s != null) canvas.drawCircle(s.x * w, s.y * h, 6f * d, dotPaint)
+            canvas.drawCircle(tx, ty, 14f * d, ringPaint)
             if (progress > 0f) {
-                val r = 30f * d
+                val r = 24f * d
                 canvas.drawArc(RectF(tx - r, ty - r, tx + r, ty + r), -90f, 360f * progress, false, arcPaint)
             }
+        }
+        if (s != null) {
+            if (boxW > 0f && boxH > 0f) {
+                // white frame = what the app locked onto
+                brackets(canvas, boxAround(s.x * w, s.y * h, w, h), subjectBracketPaint)
+            }
+            canvas.drawCircle(s.x * w, s.y * h, 5f * d, dotPaint)
         }
 
         if (SystemClock.uptimeMillis() < focusUntil) {

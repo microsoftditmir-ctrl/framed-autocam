@@ -98,6 +98,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     @Volatile private var saving = false
     @Volatile private var autoShot = true
     @Volatile private var filmIndex = 0
+    @Volatile private var autoLook: FilmLook.Look = FilmLook.byName("KODAK GOLD")
+    private var idleFrames = 0
+    private var boxW = 0.3f
+    private var boxH = 0.3f
 
     // Only touched on the analysis thread
     private var scanFrames = 0
@@ -161,6 +165,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             filmIndex = (filmIndex + 1) % FilmLook.ALL.size
             btnFilm.text = "FILM: ${FilmLook.ALL[filmIndex].name}"
             applyLivePreview()
+            if (mode == Mode.IDLE) overlayView.update(null, null, 0f, 0f, false, 0f, filmHint())
         }
         btnAutoShot.setOnClickListener {
             autoShot = !autoShot
@@ -176,6 +181,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             btnGrid.text = if (overlayView.showGrid) "GRID: ON" else "GRID: OFF"
         }
 
+        btnFilm.text = "FILM: ${FilmLook.ALL[filmIndex].name}"
         overlayView.onTap = { x, y -> focusAt(x, y) }
         overlayView.onPinch = { factor ->
             val cam = camera
@@ -317,7 +323,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             if (c is TextureView) { tv = c; break }
         }
         if (tv == null) return
-        val look = FilmLook.ALL[filmIndex]
+        val look = effectiveLook()
         if (look.name == "NATURAL") {
             tv.setLayerType(View.LAYER_TYPE_NONE, null)
         } else {
@@ -327,6 +333,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
+    private fun effectiveLook(): FilmLook.Look {
+        val l = FilmLook.ALL[filmIndex]
+        return if (l.name == "AUTO") autoLook else l
+    }
+
+    private fun filmHint(): String =
+        if (FilmLook.ALL[filmIndex].name == "AUTO") "Auto film: picks a look for each scene"
+        else "Film: ${FilmLook.ALL[filmIndex].name}"
+
     private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
 
     // ---------------------------------------------------------------- auto frame
@@ -334,7 +349,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun startScan() {
         scanFrames = 0; trackFrames = 0; lostFrames = 0; lockedFrames = 0
         targetPoint = null; lastSubject = null
-        overlayView.update(null, null, false, 0f, "Scanning for the best shot...")
+        overlayView.update(null, null, 0f, 0f, false, 0f, "Scanning for the best shot...")
+        overlayView.setScanning(true)
         animateZoomTo(1f)
         mode = Mode.SCANNING
         btnAuto.text = "STOP"
@@ -343,13 +359,33 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun stopScan(resetZoom: Boolean) {
         mode = Mode.IDLE
         btnAuto.text = "AUTO FRAME"
-        overlayView.update(null, null, false, 0f, "Tap AUTO FRAME to find the best shot")
+        overlayView.update(null, null, 0f, 0f, false, 0f, "Tap AUTO FRAME to find the best shot")
+        overlayView.setScanning(false)
         if (resetZoom) animateZoomTo(1f)
     }
 
     @androidx.annotation.OptIn(ExperimentalGetImage::class)
     private fun processFrame(proxy: ImageProxy) {
-        if (mode == Mode.IDLE || saving) { proxy.close(); return }
+        if (saving) { proxy.close(); return }
+        if (mode == Mode.IDLE) {
+            // while idle, keep the AUTO film look matched to the scene
+            if (FilmLook.ALL[filmIndex].name == "AUTO") {
+                idleFrames++
+                if (idleFrames % 20 == 0) {
+                    try {
+                        val look = FilmLook.pickAuto(smallRotatedBitmap(proxy, proxy.imageInfo.rotationDegrees))
+                        if (look.name != autoLook.name) {
+                            autoLook = look
+                            runOnUiThread { applyLivePreview() }
+                        }
+                    } catch (e: Exception) {
+                        // ignore
+                    }
+                }
+            }
+            proxy.close()
+            return
+        }
         val media = proxy.image
         if (media == null) { proxy.close(); return }
 
@@ -400,10 +436,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 val plan = CompositionAnalyzer.plan(anchor, maxZ, face != null)
                 targetPoint = plan.target
                 lastSubject = plan.subjectAfterZoom
+                boxW = (anchor.width() * plan.zoom).coerceIn(0.1f, 0.9f)
+                boxH = (anchor.height() * plan.zoom).coerceIn(0.1f, 0.9f)
                 trackFrames = 0; lostFrames = 0; lockedFrames = 0
                 mode = Mode.TRACKING
+                val bw = boxW
+                val bh = boxH
                 runOnUiThread {
-                    overlayView.update(plan.subjectAfterZoom, plan.target, false, 0f, "Zooming in...")
+                    overlayView.setScanning(false)
+                    overlayView.update(plan.subjectAfterZoom, plan.target, bw, bh, false, 0f, "Zooming in...")
                     animateZoomTo(plan.zoom)
                 }
             }
@@ -416,8 +457,24 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 // follow the detection closest to where the subject was
                 val all = faces + objs
                 val nearest = all.minByOrNull { hypot(it.centerX() - prev.x, it.centerY() - prev.y) }
-                val subject = nearest?.let { PointF(it.centerX(), it.centerY()) }
+                var subject: PointF? = nearest?.let { PointF(it.centerX(), it.centerY()) }
                     ?.takeIf { hypot(it.x - prev.x, it.y - prev.y) < 0.45f }
+
+                if (subject != null && nearest != null) {
+                    boxW = nearest.width().coerceIn(0.1f, 0.9f)
+                    boxH = nearest.height().coerceIn(0.1f, 0.9f)
+                } else if (all.isEmpty()) {
+                    // nothing recognized (scenery, buildings): follow the busiest area instead
+                    val hot = CompositionAnalyzer.findSaliencyHotspot(smallRotatedBitmap(proxy, rotation))
+                    val c = PointF(hot.centerX(), hot.centerY())
+                    if (hypot(c.x - prev.x, c.y - prev.y) < 0.45f) {
+                        subject = PointF(prev.x * 0.6f + c.x * 0.4f, prev.y * 0.6f + c.y * 0.4f)
+                        boxW = 0.3f
+                        boxH = 0.3f
+                    }
+                }
+                val bw = boxW
+                val bh = boxH
 
                 if (subject == null) {
                     lostFrames++
@@ -426,12 +483,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         scanFrames = 0
                         mode = Mode.SCANNING
                         runOnUiThread {
-                            overlayView.update(null, null, false, 0f, "Lost the subject, rescanning...")
+                            overlayView.update(null, null, 0f, 0f, false, 0f, "Lost the subject, rescanning...")
+                            overlayView.setScanning(true)
                             animateZoomTo(1f)
                         }
                     } else {
                         runOnUiThread {
-                            overlayView.update(null, target, false, 0f, "Keep the subject in view")
+                            overlayView.update(null, target, bw, bh, false, 0f, "Keep the subject in view")
                         }
                     }
                     return
@@ -457,9 +515,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
                 val fire = autoShot && lockedFrames >= requiredLockFrames
                 if (fire) mode = Mode.IDLE
+                val subj = subject
 
                 runOnUiThread {
-                    overlayView.update(subject, target, aligned, progress, hint)
+                    overlayView.update(subj, target, bw, bh, aligned, progress, hint)
                     if (fire) {
                         btnAuto.text = "AUTO FRAME"
                         capturePhoto(true)
@@ -516,11 +575,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val capture = imageCapture ?: return
         if (saving) return
         saving = true
-        val look = FilmLook.ALL[filmIndex]
+        val selected = FilmLook.ALL[filmIndex]
 
         capture.takePicture(cameraExecutor, object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
                 var ok = false
+                var usedName = selected.name
                 try {
                     val rotation = image.imageInfo.rotationDegrees
                     var bmp = image.toBitmap()
@@ -537,6 +597,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                             bmp, (bmp.width * s).toInt(), (bmp.height * s).toInt(), true
                         )
                     }
+                    val look = if (selected.name == "AUTO") FilmLook.pickAuto(bmp) else selected
+                    usedName = look.name
                     ok = saveBitmap(FilmLook.apply(bmp, look))
                 } catch (e: Throwable) {
                     ok = false
@@ -549,10 +611,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     btnAuto.text = "AUTO FRAME"
                     Toast.makeText(
                         this@MainActivity,
-                        if (ok) "Saved to Pictures/FramedAutoCam" else "Could not save photo",
+                        if (ok) "Saved ($usedName) to Pictures/FramedAutoCam" else "Could not save photo",
                         Toast.LENGTH_SHORT
                     ).show()
-                    overlayView.update(null, null, false, 0f, "Saved! Tap AUTO FRAME for the next one")
+                    overlayView.update(null, null, 0f, 0f, false, 0f, "Saved! Tap AUTO FRAME for the next one")
+                    overlayView.setScanning(false)
                     if (resetZoomAfter) animateZoomTo(1f)
                 }
             }
